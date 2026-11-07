@@ -22,6 +22,21 @@ jobs:
     permissions:
       contents: read
       packages: write
+    services:
+      mysql:
+        image: mysql:8.4.8
+        env:
+          MYSQL_ROOT_PASSWORD: smoke
+          MYSQL_DATABASE: fleet
+          MYSQL_USER: fleet
+          MYSQL_PASSWORD: smoke
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -psmoke --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,8 +80,21 @@ jobs:
           docker run --rm "$IMAGE" fleet version | tee /tmp/v
           grep -q "$VERSION" /tmp/v
 
+      # Real boot on arm64 before anything is pushed: migrations, serve, embedded UI.
+      - name: Smoke test (prepare db + serve + UI)
+        run: |
+          docker run -d --name fleet --network host \
+            -e FLEET_MYSQL_ADDRESS=127.0.0.1:3306 -e FLEET_MYSQL_DATABASE=fleet \
+            -e FLEET_MYSQL_USERNAME=fleet -e FLEET_MYSQL_PASSWORD=smoke \
+            -e FLEET_REDIS_ADDRESS=127.0.0.1:6379 -e FLEET_SERVER_TLS=false \
+            "$IMAGE" sh -c 'fleet prepare db --no-prompt && fleet serve'
+          trap 'docker logs fleet 2>&1 | tail -40' EXIT
+          for i in $(seq 90); do curl -fsS http://127.0.0.1:8080/healthz && break; sleep 2; done
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS http://127.0.0.1:8080/setup | grep -o 'assets/bundle-[^"]*\.js' | head -1 | tee /tmp/js
+          curl -fsS -o /dev/null "http://127.0.0.1:8080/$(cat /tmp/js)"
+
       - name: Push
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
