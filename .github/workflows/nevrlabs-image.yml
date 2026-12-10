@@ -1,0 +1,102 @@
+# NevrLabs build of the Fleet server image for linux/arm64.
+# Upstream (fleetdm/fleet) publishes linux/amd64 only (fleetdm/fleet#2466).
+# This branch = upstream release tag + this file; every other upstream workflow
+# is removed here so a push to nevrlabs/* runs only this.
+#
+# Upgrade: create branch nevrlabs/vX.Y.Z from tag fleet-vX.Y.Z, copy this file in,
+# drop .github/workflows/* except this one, push. Image: ghcr.io/nevrlabs/fleet:vX.Y.Z
+# ponytail: arm64 only (amd64 = official fleetdm/fleet image); add a matrix + manifest merge if one tag must serve both.
+name: nevrlabs-image
+
+on:
+  push:
+    branches: ["nevrlabs/v*"]
+
+permissions: {}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    services:
+      mysql:
+        image: mysql:8.4.8
+        env:
+          MYSQL_ROOT_PASSWORD: smoke
+          MYSQL_DATABASE: fleet
+          MYSQL_USER: fleet
+          MYSQL_PASSWORD: smoke
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -psmoke --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/setup-node@5e21ff4d9bc1a8cf6de233a3057d20ec6b3fb69d # v3.8.1
+        with:
+          node-version-file: package.json
+
+      - name: Version from branch
+        run: |
+          v="${GITHUB_REF_NAME#nevrlabs/v}"
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "branch must be nevrlabs/vX.Y.Z, got $GITHUB_REF_NAME"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/nevrlabs/fleet:v$v" >> "$GITHUB_ENV"
+
+      # Same steps as upstream .goreleaser.yml (before hooks + fleet build flags).
+      # The UI is embedded via `make generate`; skipping it yields a server that
+      # panics on missing assets (fleetdm/fleet#30822).
+      - name: Build fleet (UI + static binary)
+        run: |
+          make deps-js
+          make generate
+          make fleet-static VERSION="$VERSION" BRANCH="$GITHUB_REF_NAME"
+          file build/fleet
+          file build/fleet | grep -q 'ARM aarch64'
+          test -n "$(ls assets/bundle-*.js 2>/dev/null)"
+
+      - name: Image (upstream tools/fleet-docker/Dockerfile)
+        run: |
+          cp build/fleet tools/fleet-docker/fleet
+          docker build \
+            --build-arg FLEET_VERSION="$VERSION" \
+            --label org.opencontainers.image.source=https://github.com/NevrLabs/fleet \
+            -t "$IMAGE" tools/fleet-docker
+          docker run --rm "$IMAGE" fleet version | tee /tmp/v
+          grep -q "$VERSION" /tmp/v
+
+      # Real boot on arm64 before anything is pushed: migrations, serve, embedded UI.
+      - name: Smoke test (prepare db + serve + UI)
+        run: |
+          docker run -d --name fleet --network host \
+            -e FLEET_MYSQL_ADDRESS=127.0.0.1:3306 -e FLEET_MYSQL_DATABASE=fleet \
+            -e FLEET_MYSQL_USERNAME=fleet -e FLEET_MYSQL_PASSWORD=smoke \
+            -e FLEET_REDIS_ADDRESS=127.0.0.1:6379 -e FLEET_SERVER_TLS=false \
+            "$IMAGE" sh -c 'fleet prepare db --no-prompt && fleet serve'
+          trap 'docker logs fleet 2>&1 | tail -40' EXIT
+          for _ in $(seq 90); do curl -fsS http://127.0.0.1:8080/healthz && break; sleep 2; done
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS http://127.0.0.1:8080/setup | grep -o 'assets/bundle-[^"]*\.js' | head -1 | tee /tmp/js
+          curl -fsS -o /dev/null "http://127.0.0.1:8080/$(cat /tmp/js)"
+
+      - name: Push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
